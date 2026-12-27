@@ -1,0 +1,47 @@
+namespace blinter.cli
+
+test "stdin, rule selection and JSON Lines" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        std.sys.Stdio.Capture.feed_text("dbg!(x.unwrap()); todo!()")
+        assert run(["--only", "todo,unwrap_used", "--json", "-"])? == 1
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == 2
+        let row = std.json.decode<Diagnostic>(lines[0])?
+        assert row.path == "<stdin>"
+        assert row.finding.rule == "unwrap_used" && row.finding.column == 8
+        assert std.json.decode<Diagnostic>(lines[1])?.finding.rule == "todo"
+    }
+}
+
+test "default walk skips hidden directories, target and non-Rust files" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        for dir in ["src", ".git", "target"] { std.sys.Fs.make_dir_all(dir)? }
+        for file in ["src/notes.md", ".git/b.rs", "target/c.rs"] {
+            std.sys.write_text(file, "panic!()")?
+        }
+        std.sys.write_text("src/a.rs", "fn ok() {}")?
+        assert run([])? == 0
+        assert run(["src/notes.md"])? == 1
+        assert std.sys.Stdio.Capture.stdout_text()?.starts_with("src/notes.md:1:1: panic:")
+        assert run(["--only", "unknown", "."])? == 2
+        assert run(["--bad-flag"])? == 2
+        assert !std.sys.Stdio.Capture.stderr_text()?.is_empty()
+    }
+}
+
+test "ordered reports across parallel batches" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        let paths: Vec<str> = []
+        for i in 0..513 {
+            let name = "f$i.rs"
+            std.sys.write_text(name, "dbg!(0)")?
+            paths.push(move name)
+        }
+        assert run(paths)? == 1
+        let lines = std.sys.Stdio.Capture.stdout_text()?.lines()
+        assert lines.len() == paths.len()
+        for i in 0..paths.len() {
+            assert lines[i].starts_with("f$i.rs:1:1: dbg_macro:")
+        }
+    }
+}

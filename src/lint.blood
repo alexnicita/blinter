@@ -1,0 +1,223 @@
+namespace blinter
+
+/// A Rust call site. Offset is zero-based. Line and byte column start at one.
+@derive(std.Json)
+pub struct Finding {
+    pub rule: str
+    pub offset: u64
+    pub line: u64
+    pub column: u64
+}
+
+/// Clippy-compatible identifiers and short explanations, in display order.
+pub const RULES: [(str, str); 9] = [
+    ("dbg_macro", "Remove the debug probe"),
+    ("todo", "Finish this placeholder before shipping"),
+    ("unimplemented", "Implement this branch or return an error"),
+    ("panic", "Consider returning an error instead of panicking"),
+    ("unreachable", "Check the invariant that makes this branch unreachable"),
+    ("print_stdout", "Check whether this output belongs on stdout"),
+    ("print_stderr", "Check whether this output belongs on stderr"),
+    ("unwrap_used", "Handle the other case or propagate it with ?"),
+    ("expect_used", "Check whether this failure should reach the caller")
+]
+
+/// Explain a rule identifier, returning an empty string for unknown rules.
+pub fn explain(rule: str) -> str {
+    for item in RULES {
+        if item.0 == rule { return item.1.clone() }
+    }
+    ""
+}
+
+priv fn macro_rule(name: [u8]) -> str {
+    if name.eq("dbg") { return "dbg_macro" }
+    if name.eq("todo") { return "todo" }
+    if name.eq("panic") { return "panic" }
+    if name.eq("unreachable") { return "unreachable" }
+    if name.eq("unimplemented") { return "unimplemented" }
+    if name.eq("print") || name.eq("println") { return "print_stdout" }
+    if name.eq("eprint") || name.eq("eprintln") { return "print_stderr" }
+    ""
+}
+
+// Rust's Pattern_White_Space includes five non-ASCII scalars.
+@inline(always)
+priv fn space(s: [u8], at: u64) -> u64 {
+    if s[at] < 128 { return if std.bytes.is_space(s[at]) { 1 } else { 0 } }
+    unicode_space(s, at)
+}
+
+@cold
+priv fn unicode_space(s: [u8], at: u64) -> u64 {
+    let ch = s.decode_utf8_at(at) catch { std.Malformed { .. } => return 0 }
+    if ch.c is 0x85 | 0x200e | 0x200f | 0x2028 | 0x2029 { ch.len } else { 0 }
+}
+
+// Rust block comments nest. Even an unfinished comment consumes the rest of the file.
+priv fn block(s: [u8], start: u64) -> u64 {
+    let depth: u64 = 1
+    let i = start
+    while i < s.len() {
+        i = s.find_byte2(i, s.len(), '/', '*')
+        if i + 1 >= s.len() { break }
+        if s[i] == '/' && s[i + 1] == '*' {
+            depth += 1
+            i += 2
+        } else if s[i] == '*' && s[i + 1] == '/' {
+            depth -= 1
+            i += 2
+            if depth == 0 { return i }
+        } else {
+            i += 1
+        }
+    }
+    s.len()
+}
+
+// Walk across whitespace and comments between tokens.
+priv fn trivia(s: [u8], start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let width = space(s, i)
+        if width > 0 {
+            i += width
+            continue
+        }
+        if s[i] != '/' || i + 1 >= s.len() { break }
+        if s[i + 1] == '/' { i = s.find_byte(i + 2, s.len(), '\n') }
+        else if s[i + 1] == '*' { i = block(s, i + 2) }
+        else { break }
+    }
+    i
+}
+
+priv fn quoted(s: [u8], quote: u64) -> u64 {
+    // Only a quote in a character literal can start a spurious string.
+    if quote + 1 < s.len() && s[quote + 1] == '\'' {
+        if quote > 0 && s[quote - 1] == '\'' { return quote + 2 }
+        if quote > 1 && s[quote - 2] == '\'' && s[quote - 1] == '\\' { return quote + 2 }
+    }
+    let prefix = quote
+    while prefix > 0 && s[prefix - 1] == '#' { prefix -= 1 }
+    let i = quote + 1
+    if prefix > 0 && s[prefix - 1] == 'r' {
+        // Raw strings, including br and cr, close with the same number of hashes.
+        let hashes = quote - prefix
+        while i < s.len() {
+            i = s.find_byte(i, s.len(), '"')
+            if i + hashes >= s.len() { break }
+            i += 1
+            if s[i..i + hashes].eq(s[prefix..quote]) { return i + hashes }
+        }
+    } else {
+        while i < s.len() {
+            i = s.find_byte2(i, s.len(), '"', '\\')
+            if i == s.len() { break }
+            if s[i] == '"' { return i + 1 }
+            i += 2
+        }
+    }
+    s.len()
+}
+
+priv fn report(mut out: Vec<Finding>, s: [u8], at: u64, move rule: str) {
+    // Resolve positions only on hits, scanning disjoint gaps between them.
+    let start: u64 = 0
+    let line: u64 = 1
+    let column: u64 = 1
+    if !out.is_empty() {
+        let last = out[out.len() - 1]
+        start = last.offset
+        line = last.line
+        column = last.column
+    }
+    let gap = s[start..at]
+    if gap.rfind_byte('\n') is .Some(nl) {
+        line += gap.count_byte('\n')
+        column = gap.len() - nl
+    } else {
+        column += gap.len()
+    }
+    out.push(Finding { rule: move rule, offset: at, line, column })
+}
+
+priv fn method(mut out: Vec<Finding>, s: [u8], dot: u64) {
+    if dot > 0 && s[dot - 1] == '.' { return }
+    let a = dot + 1
+    if a == s.len() { return }
+    if s[a] != 'u' && s[a] != 'e' {
+        if s[a] < 128 && s[a] > ' ' && s[a] != '/' && s[a] != 'r' { return }
+        a = trivia(s, a)
+        if s[a..].starts_with("r#") { a += 2 }
+    }
+    let rule = if s[a..].starts_with("unwrap") { "unwrap_used" }
+        else if s[a..].starts_with("expect") { "expect_used" }
+        else { return }
+    // Both method names are six bytes. Only an optional _err may precede the call.
+    let b = a + 6
+    if s[b..].starts_with("_err") { b += 4 }
+    let next = trivia(s, b)
+    if next < s.len() && s[next] == '(' { report(mut out, s, a, move rule) }
+}
+
+priv fn invocation(mut out: Vec<Finding>, s: [u8], before: u64, bang: u64) {
+    let b = before
+    while b > 0 {
+        let prev = if s[b - 1] < 128 { b - 1 } else { s.utf8_rewind_incomplete(b - 1) }
+        if space(s, prev) == 0 { break }
+        b = prev
+    }
+    let a = b
+    while a > 0 && (std.text.is_ascii_alnum(s[a - 1]) || s[a - 1] == '_') { a -= 1 }
+    if b - a < 3 { return }
+    if a > 0 && s[a - 1] >= 128 && space(s, s.utf8_rewind_incomplete(a - 1)) == 0 {
+        if a != 3 || !s.starts_with("\u{feff}") { return }
+    }
+    let rule = macro_rule(s[a..b])
+    if rule.is_empty() { return }
+    let next = trivia(s, bang + 1)
+    if next < s.len() && s[next] is '(' | '[' | '{' { report(mut out, s, a, move rule) }
+}
+
+// Nonzero bits mark punctuation that can open a call, comment or string.
+// Keep the full-width load in the hot loop and pad only the last block.
+priv fn candidates(s: [u8], base: u64) -> u64 {
+    let v = if s.len() - base >= 64 { std.simd.u8x64.load(s, base) }
+        else { std.simd.u8x64.load_tail(s, base, 0) }
+    ((v == '.') | (v == '!') | (v == '/') | (v == '"')).bitmask()
+}
+
+/// Scan Rust source without a project, compiler or filesystem. Results are in source order.
+pub fn lint(s: [u8]) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    // Skip a UTF-8 BOM and a script shebang, but keep Rust inner attributes.
+    let resume: u64 = if s.starts_with("\u{feff}") { 3 } else { 0 }
+    if s[resume..].starts_with("#!") {
+        let next = trivia(s, resume + 2)
+        if next == s.len() || s[next] != '[' { resume = s.find_byte(resume, s.len(), '\n') }
+    }
+    let base: u64 = 0
+    while base < s.len() {
+        let bits = candidates(s, base)
+        while bits != 0 {
+            let i = base + bits.trailing_zeros()
+            bits &= bits - 1 // Consume the leftmost remaining candidate.
+            if i < resume { continue }
+            match s[i] {
+                '"' => resume = quoted(s, i),
+                '.' => method(mut out, s, i),
+                '!' => invocation(mut out, s, i, i),
+                _ => {
+                    resume = trivia(s, i)
+                    if resume < s.len() && s[resume] == '!' {
+                        invocation(mut out, s, i, resume)
+                        resume += 1
+                    }
+                }
+            }
+        }
+        base = std.num.max(base + 64, resume)
+    }
+    out
+}

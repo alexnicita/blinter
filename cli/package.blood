@@ -1,0 +1,5 @@
+Package {
+    name: "blinter.cli"
+    entry: "blinter.cli.main"
+    deps: [Dep { name: "blinter" }]
+}

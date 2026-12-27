@@ -1,0 +1,54 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            host: linux-x86_64
+            sha: e17a873659d8efbc8b772a50fdfda5d4caa34918f03d69b7bbc519028aceda94
+          - runner: ubuntu-24.04-arm
+            host: linux-arm64
+            sha: 668b100fa33ad18a6ecd06977bf758c0c24eccdcdf2ea8f813d37d83c7f483d9
+          - runner: macos-15
+            host: macos-arm64
+            sha: 092cfc0b1a1b47b59e237d0ccf419a0c39ccc57e2f88b348fea947490574fac7
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        working-directory: ${{ runner.temp }}
+        run: |
+          archive=blood-0.0.24-${{ matrix.host }}.tar.gz
+          curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.24/$archive" -o "$archive"
+          echo "${{ matrix.sha }}  $archive" | shasum -a 256 -c -
+          mkdir blood
+          tar xzf "$archive" -C blood
+          echo "$PWD/blood" >> "$GITHUB_PATH"
+      - name: Check, test and build
+        run: |
+          blood check
+          blood lint
+          blood test --release
+          blood build --release -o blinter
+          echo 'fn main() { let _ = "todo!()"; }' | ./blinter -
+          tar czf blinter-${{ matrix.host }}.tar.gz blinter LICENSE \
+            -C "$RUNNER_TEMP" blood/LICENSE blood/THIRD-PARTY-NOTICES.md blood/UNICODE-LICENSE.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push'
+        with:
+          name: blinter-${{ matrix.host }}
+          path: blinter-${{ matrix.host }}.tar.gz
+          retention-days: 3

@@ -1,0 +1,68 @@
+namespace blinter
+
+test "each advertised rule has an example" {
+    let examples = ["dbg!(x)", "todo!{}", "unimplemented![]", "panic!()", "unreachable!()",
+        "print!()", "eprintln!()", "x.unwrap_err()", "x.expect(\"why\")"]
+    assert examples.len() == RULES.len()
+    for i in 0..examples.len() {
+        let hits = lint(examples[i])
+        assert hits.len() == 1
+        assert hits[0].rule == RULES[i].0
+        assert !explain(hits[0].rule).is_empty()
+    }
+    assert lint("println!(); eprint!(); v.expect_err(msg); a.unwrap()").len() == 4
+}
+
+test "byte positions across CRLF and Unicode" {
+    let hits = lint("α; dbg!(x.unwrap());\r\n\ttodo!()")
+    assert hits.len() == 3
+    assert hits[0].offset == 4 && hits[0].column == 5 && hits[0].line == 1
+    assert hits[1].offset == 11 && hits[1].column == 12
+    assert hits[2].line == 2 && hits[2].column == 2
+}
+
+test "comments separate tokens and block comments nest" {
+    let hits = lint("/* /* dbg!() */ todo!() */ std::dbg /* why */ ! // x\n (x. /* a */ unwrap /**/ ())")
+    assert hits.len() == 2
+    assert hits[0].rule == "dbg_macro" && hits[1].rule == "unwrap_used"
+    assert lint("dbg // todo!\n ![x]").len() == 1
+    assert lint("// dbg!()\n/* panic!() /* */ todo!()").is_empty()
+}
+
+test "Rust strings, escapes, byte chars and lifetimes" {
+    let code = r####"b"dbg!()" c"todo!()" "escaped \" panic!()" r#"dbg!()"#
+        br##" "# todo!() "## cr"v.unwrap()" b'"' '\"' 'a' &'a str; panic!("real")"####
+    let hits = lint(code)
+    assert hits.len() == 1 && hits[0].rule == "panic"
+    assert lint("r##\"unterminated \"# dbg!()").is_empty()
+    assert lint("\"unterminated todo!()\\").is_empty()
+}
+
+test "identifiers and punctuation need real call boundaries" {
+    assert lint("mydbg!(); βdbg!(); _todo!(); dbg != x; if !ok {}").is_empty()
+    assert lint("x.unwrap_or(2); x.expected(); x.unwrap; 0..unwrap(); expect()").is_empty()
+    assert lint("r#dbg!{v.r#expect_err(msg)}").len() == 2
+    assert lint("\u{feff}dbg\u{200e}!(v.\u{2028}unwrap())").len() == 2
+    assert lint("#!/bin/sh # dbg!(x)\ntodo!()").len() == 1
+    assert lint("#![cfg(test)] todo!()").len() == 1
+}
+
+test "all SIMD alignments and truncated input" {
+    for n in 0..128 {
+        let pad = " ".repeat(n)
+        let code = "$pad/* dbg!() */ \"todo!()\" dbg!(x.unwrap())"
+        let hits = lint(code)
+        assert hits.len() == 2 && hits[0].offset == n + 23
+        for tail in ["/", "/*", "\"", "'", ".", ".r#", ".u", ".unwrap", "!", "dbg!"] {
+            assert lint("$pad$tail").is_empty()
+        }
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn clean(src: [u8]) -> bool { lint(src).is_empty() }
+
+test "no heap allocation or copies for clean source" {
+    let src = "/* todo!() */ let value = parsed.unwrap_or(\"dbg!()\");\n".repeat(128)
+    assert clean(src)
+}
