@@ -2,7 +2,7 @@ namespace blinter.cli
 
 /// Find debug output, unfinished code and panic sites in Rust.
 @derive(cli.Command)
-@cli.Command(name: "blinter", version: "0.1.0", after_help: "Exit 0 if clean, 1 for findings, 2 for errors.")
+@cli.Command(name: "blinter", version: "0.2.0", after_help: "Exit 0 if clean, 1 for findings, 2 for errors.")
 priv struct Options {
     @cli.Command(help: "Emit one JSON object per finding")
     json: bool

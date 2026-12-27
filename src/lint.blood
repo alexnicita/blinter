@@ -59,7 +59,11 @@ priv fn block(s: [u8], start: u64) -> u64 {
     let depth: u64 = 1
     let i = start
     while i < s.len() {
-        i = s.find_byte2(i, s.len(), '/', '*')
+        // Short text runs are common between nested delimiters.
+        if s[i] != '/' && s[i] != '*' {
+            if i + 1 < s.len() && (s[i + 1] is '/' | '*') { i += 1 }
+            else { i = s.find_byte2(i + 1, s.len(), '/', '*') }
+        }
         if i + 1 >= s.len() { break }
         if s[i] == '/' && s[i + 1] == '*' {
             depth += 1
@@ -122,6 +126,14 @@ priv fn quoted(s: [u8], quote: u64) -> u64 {
 }
 
 priv fn report(mut out: Vec<Finding>, s: [u8], at: u64, move rule: str) {
+    // An exception belongs to exactly one name, even in a chain of calls.
+    let end = at
+    if end >= 2 && s[end - 2..end].eq("r#") { end -= 2 }
+    while end > 0 && (s[end - 1] is ' ' | '\t') { end -= 1 }
+    if end >= 2 && s[end - 2..end].eq("*/") {
+        let marker = "/* blinter:allow $rule */"
+        if s[..end].ends_with(marker) { return }
+    }
     // Resolve positions only on hits, scanning disjoint gaps between them.
     let start: u64 = 0
     let line: u64 = 1

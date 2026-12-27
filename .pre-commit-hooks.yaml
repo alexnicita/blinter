@@ -1,0 +1,6 @@
+- id: blinter
+  name: Blinter
+  language: system
+  entry: blinter
+  args: ["--"]
+  types: [rust]

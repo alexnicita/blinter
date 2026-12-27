@@ -1,106 +1,16 @@
 namespace blinter.bench
 
-// Every rule fires once. The rest of the crate contains near misses.
-priv const CASES: str = """
-    pub fn cases(x: Option<u32>, which: u32) -> u32 {
-        match which {
-            0 => dbg!(which),
-            1 => todo!(),
-            2 => unimplemented!(),
-            3 => panic!("no"),
-            4 => unreachable!(),
-            5 => { println!("out"); 5 },
-            6 => { eprintln!("err"); 6 },
-            7 => x.unwrap(),
-            _ => x.expect("missing"),
-        }
-    }
-    """
-
-// Clippy underlines the full receiver expression. Blinter points at the method name.
-priv fn agree(b: str, c: str, count: u64) -> bool fails { std.json.Bad } {
-    let hits: Vec<blinter.Finding> = []
-    for line in b.lines() {
-        hits.push(std.json.Cursor.new(line).field("finding")?.decode<blinter.Finding>()?)
-    }
-    if hits.len() != count { return false }
-    for line in c.lines() {
-        let row = std.json.Cursor.new(line)
-        let code = row.field("code")?
-        if code.kind()? is .Null { continue }
-        let id = code.field("code")?.as_str()?
-        let span = row.field("spans")?.index(0)?
-        let lo = span.field("byte_start")?.as_u64()?
-        let hi = span.field("byte_end")?.as_u64()?
-        let i: u64 = 0
-        while i < hits.len() {
-            let h = hits[i]
-            if lo <= h.offset && h.offset < hi && id == "clippy::${h.rule}" { break }
-            i += 1
-        }
-        if i == hits.len() { return false }
-        let _ = hits.remove(i) catch { NotFound { .. } => return false }
-    }
-    hits.is_empty()
-}
-
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
-    fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed } {
-    let dir = std.r#test.TempDir.new()?
-    defer std.r#test.TempDir.close_quiet(move dir)
-    let src = dir.join("bench.rs")?
-    let rustup = std.sys.command("rustup")
-    rustup.args = ["which", "clippy-driver"]
-    let driver = std.sys.Process.run(rustup)?.stdout.trim()
-    let b = std.sys.command("./blinter")
-    b.args = ["--json", src.clone()]
-    let c = std.sys.command(driver)
-    c.args = ["--edition=2021", "--crate-type=lib", "--emit=metadata", "-o",
-        dir.join("out.rmeta")?, "--error-format=json", "-Aclippy::all", src.clone()]
-    for rule in blinter.RULES { c.args.push("-Wclippy::${rule.0}") }
-
-    let commands = [b, c]
-    let clean = ""
-    for i in 0..4096 {
-        clean.push("pub fn parse_$i(s: &str) -> Option<usize> {\n")
-        clean.push("    // todo!() is just an example\n    let v = s.strip_prefix(\"dbg!\")?;\n")
-        clean.push("    Some(v.trim().len() + $i)\n}\n")
-    }
-    let inputs: Vec<(str, str, u64)> = [
-        ("tiny", CASES, 9), ("clean", clean.clone(), 0), ("mixed", "$clean$CASES", 9)
-    ]
-    for path in std.os.args() {
-        let source = std.sys.Fs.read_text(path)?
-        let count = blinter.lint(source).len()
-        inputs.push((path.clone(), move source, count))
-    }
-    for (label, source, count) in inputs {
-        std.sys.write_text(src, source)?
-        let times: [Vec<u64>; 2] = [[], []]
-        for round in 0..12 {
-            let log = ["", ""]
-            for k in 0..2 {
-                let side = (round + k) % 2
-                let start = std.perf.now_ns()
-                let out = std.sys.Process.run_status(commands[side])?
-                let elapsed = std.perf.now_ns() - start
-                let expected: u8 = if side == 0 && count > 0 { 1 } else { 0 }
-                if !(out.status is .Code(code) && code == expected) {
-                    std.sys.Stdio.eprintln(out.stderr)
-                    return 2
-                }
-                if round > 0 { times[side].push(elapsed) }
-                log[side] = if side == 0 { out.stdout } else { out.stderr }
-            }
-            if !agree(log[0], log[1], count)? {
-                std.sys.Stdio.eprintln("Mismatched diagnostics on $label")
-                return 1
-            }
-        }
-        for t in mut times { t.sort() }
-        let left = times[0][5] / 1000
-        let right = times[1][5] / 1000
-        std.sys.Stdio.write_out("$label  ${source.len()} bytes  $count hits  blinter $left µs  clippy $right µs\n")?
+// Keep file reads, startup and diagnostic formatting outside the timer.
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let src = std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    let rounds = 16000000 / std.num.max(src.len(), 1024) + 1
+    let total: u64 = 0
+    let start = std.perf.now_ns()
+    for _ in 0..rounds { total += blinter.lint(src).len() }
+    let ns = (std.perf.now_ns() - start) / rounds
+    std.sys.Stdio.write_out("$ns\n$total\n")?
+    for h in blinter.lint(src) {
+        std.sys.Stdio.write_out("${h.rule} ${h.offset} ${h.line} ${h.column}\n")?
     }
     0
 }

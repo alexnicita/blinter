@@ -41,10 +41,32 @@ Blood’s SIMD operations scan 64 bytes at a time. Blinter skips strings and nes
 
 Checks use names as written. A custom `.unwrap()` can trigger, an alias can slip through, and code behind `#[cfg]` stays visible. Blinter ignores lint attributes. Keep [Clippy](https://doc.rust-lang.org/clippy/) for type-aware checks and macro expansion.
 
+## Allow one call
+
+Put a comment immediately before the name, on the same line. The rule must match. A second call on that line is still checked.
+
+```rust
+/* blinter:allow print_stdout */ println!("done");
+let n = checked./* blinter:allow unwrap_used */ unwrap();
+```
+
+## Check staged Rust files
+
+Install `blinter` on your PATH, add this entry under `repos` in `.pre-commit-config.yaml` and run `pre-commit install`.
+
+```yaml
+- repo: https://github.com/alexnicita/blinter
+  rev: v0.2.0
+  hooks:
+    - id: blinter
+```
+
+In Vim or Neovim, run `:cexpr system('blinter .')` and `:copen` to jump between findings.
+
 ## Use the library
 
 ```sh
-blood pkg add github:alexnicita/blinter@v0.1.0
+blood pkg add github:alexnicita/blinter@v0.2.0
 ```
 
 ```blood
@@ -57,25 +79,27 @@ test "reject placeholders" {
 
 [`blinter.lint`](src/lint.blood) borrows bytes and returns a `Vec<Finding>` in source order. No dependencies or host permissions. Each finding has a rule ID, zero-based byte offset, one-based line and one-based byte column. `--json` emits one object per line with `path`, `finding` and `message`.
 
-## Blinter and Clippy
+## Blood vs optimized Rust
 
-Median wall time in milliseconds on an Apple M1 Pro running macOS 26.3, Blood 0.0.24 and Rust 1.101.0.
+Median microseconds per in-memory scan on an Apple M1 Pro, macOS 26.3. Both scanners use 64-byte SIMD, the same nine rules and the same exception syntax.
 
-| Rust input | Bytes | Matching hits | Blinter | Clippy |
+| Input | Bytes | Hits | Blood | Rust |
 | --- | ---: | ---: | ---: | ---: |
-| [Camino 1.2.6](https://github.com/camino-rs/camino/blob/86ed28351d83fa7ef8287bcd5af36b8a4f073c0c/src/lib.rs) | 118,642 | 2 | 2.51 | 105.53 |
-| One example per rule | 344 | 9 | 2.71 | 28.86 |
-| 4,096 generated functions | 616,276 | 0 | 2.83 | 711.21 |
-| Same functions plus all nine examples | 616,620 | 9 | 2.83 | 709.35 |
+| [Camino 1.2.6](https://github.com/camino-rs/camino/blob/86ed28351d83fa7ef8287bcd5af36b8a4f073c0c/src/lib.rs) | 118,642 | 2 | 33.99 | 51.71 |
+| Nested comments and raw strings | 671,744 | 0 | 253.26 | 320.44 |
+| Same with occasional calls | 672,648 | 72 | 263.81 | 435.64 |
+| Dense calls | 115,712 | 9,216 | 177.93 | 193.08 |
 
-The [benchmark](cli/bench.blood) alternates fresh processes for 11 measured pairs after one warm-up pair. It includes startup, file reads and JSON output, and checks each rule and byte position against a Clippy span. It invokes `clippy-driver` directly with the nine lints enabled. Clippy also type-checks and emits metadata. The timings compare workflows with different scopes.
-
-Reproduce with rustup after building Blinter. Omit the file argument for generated inputs alone.
+[Run the comparison](bench/run.py) with Python 3, Blood 0.0.24 and rustup. Pass any additional Rust files as arguments.
 
 ```sh
-rustup toolchain install 1.101.0 --profile minimal --component clippy
-curl -fsSL https://raw.githubusercontent.com/camino-rs/camino/86ed28351d83fa7ef8287bcd5af36b8a4f073c0c/src/lib.rs -o camino.rs
-RUSTUP_TOOLCHAIN=1.101.0 blood run --release blinter.bench.main -- camino.rs
+rustup toolchain install nightly-2025-07-24 --profile minimal
+curl -fsSL https://raw.githubusercontent.com/camino-rs/camino/86ed28351d83fa7ef8287bcd5af36b8a4f073c0c/src/lib.rs -o /tmp/camino.rs
+RUST_TOOLCHAIN=nightly-2025-07-24 python3 bench/run.py /tmp/camino.rs
 ```
+
+The harness alternates order for 11 measured pairs after one warm-up pair. Each process scans about 16 MB in batches for the inputs above. Timing includes building and dropping findings. Startup, file reads and printing are excluded. Every pair must agree on counts, ordered IDs, offsets, lines and byte columns.
+
+[Blood](cli/bench.blood) uses release mode, optimization level 3 and full LTO. The [Rust reference](bench/rust.rs) uses nightly portable SIMD, `-O`, native CPU tuning, LTO and panic abort. These results compare two implementations on one machine. They don't establish a general language ranking.
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [MIT License](LICENSE)

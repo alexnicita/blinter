@@ -13,7 +13,7 @@ blood build --release -o blinter
 
 1. Start in [the scanner tests](src/lint_tests.blood). Show one call that should trigger and a similar expression that should pass. Include a comment or string containing the same spelling.
 2. Add the identifier and a useful suggestion to `RULES` in [the library](src/lint.blood). Use Clippy’s name where the checks overlap. Match the whole call name and point at its first byte.
-3. Update the README and [comparison fixture](cli/bench.blood). Describe any intentional difference from Clippy in your pull request.
+3. Update the README, [Rust reference](bench/rust.rs) and [comparison cases](bench/run.py). Run `python3 bench/run.py` with nightly Rust installed.
 
 Keep checks local to the source file. The library accepts borrowed bytes and has no host permissions. File discovery, parallelism and output belong in [the CLI](cli/main.blood).
 
